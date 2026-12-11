@@ -1,0 +1,208 @@
+# Release workflow for toml -- an official AeonCoreX-Lab
+# package for XPhage. Each package versions and releases
+# independently: this repo's tags are this package's tags.
+#
+# Same changelog-first flow as XPM and the main XPhage
+# repo (see RELEASING.md): the release body is
+# CHANGELOG.md's [Unreleased] section, extracted by
+# scripts/cut-release.sh. A preflight job fails in seconds
+# if [Unreleased] is empty or the tag does not match the
+# VERSION file and xpm.toml. The test job then runs the
+# full suite with the latest official XPhage release
+# (checksum-verified fetch, fail-loud). Only then is the
+# source archive packaged, checksummed (SHA256SUMS), and
+# published as a GitHub Release; a final job commits the
+# changelog bump back to the default branch.
+#
+# Trigger: push a tag v<version> (matching VERSION), or
+# run manually with a tag input naming an existing tag
+# (retry/repair path).
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Existing tag to release (e.g. v0.1.0)"
+        required: true
+
+permissions:
+  contents: write
+
+jobs:
+  preflight:
+    name: Preflight (changelog + version)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    outputs:
+      tag: ${{ steps.tag.outputs.tag }}
+      version: ${{ steps.tag.outputs.version }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.tag || github.ref }}
+      - name: Determine release tag
+        id: tag
+        run: |
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            TAG="${{ inputs.tag }}"
+          else
+            TAG="$GITHUB_REF_NAME"
+          fi
+          V="${TAG#v}"
+          FILE_V=$(cat VERSION)
+          if [ "$V" != "$FILE_V" ]; then
+            echo "::error::tag $TAG (version $V) does not match VERSION file ($FILE_V)"
+            exit 1
+          fi
+          if ! grep -q "^version *= \"$V\"" xpm.toml; then
+            echo "::error::tag $TAG does not match version in xpm.toml"
+            exit 1
+          fi
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+          echo "version=$V" >> "$GITHUB_OUTPUT"
+          echo "Releasing $TAG (version $V)"
+      - name: Generate release notes from CHANGELOG.md
+        run: |
+          bash scripts/cut-release.sh notes '${{ steps.tag.outputs.tag }}' > CHANGELOG_NOTES.md
+          echo "--- release notes ---"
+          cat CHANGELOG_NOTES.md
+      - name: Upload release notes
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-notes
+          path: CHANGELOG_NOTES.md
+          if-no-files-found: error
+
+  test:
+    name: Tests (latest XPhage release)
+    needs: preflight
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.tag || github.ref }}
+      - name: Fetch the latest XPhage release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: sh scripts/fetch-xphage.sh x86_64-unknown-linux-gnu "$PWD/xphage-home"
+      - name: Run tests and examples
+        env:
+          XPHAGE_HOME: ${{ github.workspace }}/xphage-home
+        run: bash tests/run_tests.sh
+
+  package:
+    name: Package source archive
+    needs: [preflight, test]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.tag || github.ref }}
+      - name: Build the source archive
+        run: |
+          version="${{ needs.preflight.outputs.version }}"
+          stage="toml-$version"
+          mkdir -p "$stage"
+          cp -R src examples docs tests scripts .github "$stage/"
+          cp xpm.toml VERSION README.md CHANGELOG.md RELEASING.md LICENSE "$stage/"
+          cat > "$stage/BUILD-INFO" <<EOF
+          toml $version
+          Pure-source XPhage library package (no platform binary):
+          add it to a project with \`xpm add toml\` and \`~link "toml"\`,
+          or extract this archive and use it as a path dependency.
+          Requires XPhage >= 0.1.0 (see xphage_min in xpm.toml).
+          EOF
+          tar -czf "$stage.tar.gz" "$stage"
+          ls -lh "$stage.tar.gz"
+          tar -tzf "$stage.tar.gz"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: toml-${{ needs.preflight.outputs.version }}-source
+          path: "*.tar.gz"
+          if-no-files-found: error
+
+  release:
+    name: GitHub Release
+    needs: [preflight, package]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - name: Download archive
+        uses: actions/download-artifact@v4
+        with:
+          path: assets
+          merge-multiple: true
+          pattern: toml-*
+      - name: Download release notes
+        uses: actions/download-artifact@v4
+        with:
+          name: release-notes
+      - name: Checksums + release notes
+        run: |
+          cd assets
+          ls -lh
+          sha256sum toml-*.tar.gz > SHA256SUMS
+          cat SHA256SUMS
+          V="${{ needs.preflight.outputs.version }}"
+          {
+            echo "## toml v$V"
+            echo ""
+            echo "TOML parser and serializer for XPhage."
+            echo "Verify downloads against \`SHA256SUMS\`."
+            echo ""
+            echo "### Install"
+            echo ""
+            echo "In an XPhage project: \`xpm add toml\`, then \`~link \"toml\"\` in your source. The archive below is the complete source of this release (the same tree Spore pins by commit and checksum)."
+            echo ""
+            echo "---"
+            echo ""
+            cat ../CHANGELOG_NOTES.md
+          } > ../RELEASE_NOTES.md
+          cat ../RELEASE_NOTES.md
+      - name: Create GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          TAG="${{ needs.preflight.outputs.tag }}"
+          if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release upload "$TAG" --repo "$GITHUB_REPOSITORY" \
+              --clobber assets/toml-*.tar.gz assets/SHA256SUMS
+            gh release edit "$TAG" --repo "$GITHUB_REPOSITORY" \
+              --title "toml $TAG" --notes-file RELEASE_NOTES.md
+          else
+            gh release create "$TAG" \
+              --repo "$GITHUB_REPOSITORY" \
+              --title "toml $TAG" \
+              --notes-file RELEASE_NOTES.md \
+              assets/toml-*.tar.gz assets/SHA256SUMS
+          fi
+
+  # Moves CHANGELOG.md's [Unreleased] content under this
+  # release's version heading and commits that back to the
+  # default branch. Runs after publishing so a failure here
+  # never blocks the release itself; if the branch has moved
+  # past the tag, the push is rejected loudly instead of
+  # guessing. (Same flow as XPM / the main XPhage repo.)
+  update-changelog:
+    name: Update CHANGELOG.md
+    needs: [preflight, release]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.tag || github.ref }}
+      - name: Update CHANGELOG.md for this release
+        run: |
+          TAG="${{ needs.preflight.outputs.tag }}"
+          bash scripts/cut-release.sh bump "$TAG"
+          git config user.name "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+          git add CHANGELOG.md
+          git commit -m "docs: move CHANGELOG.md [Unreleased] into $TAG"
+          git push origin "HEAD:${{ github.event.repository.default_branch }}"
