@@ -1,0 +1,1210 @@
+// parser.xh -- TOML text -> TomlValue.
+// Part of the `toml` package; see lib.xh for the overview
+// and README.md for the supported subset in full.
+//
+// Supported: key/value pairs, bare/quoted/dotted keys,
+// [table] and [[array-of-tables]] headers, basic / literal /
+// multiline-basic / multiline-literal strings with escapes,
+// decimal/hex/octal/binary integers with underscores,
+// floats (exponent, inf, nan), booleans, nested arrays with
+// comments and trailing commas, inline tables, and
+// RFC 3339-shaped datetimes kept as text. Duplicate keys,
+// redefined tables, and type conflicts are errors, as in
+// TOML itself. Errors carry a 1-based line number; invalid
+// input is always Result.Err, never a panic.
+
+~link "core"
+~link "string"
+~link "collections"
+
+forge TomlParser {
+    src: str
+    pos: int
+    depth: int
+    // Full paths (segments joined by \u{1}) that were defined
+    // by a [table] header, ashas_sign as a value, or created
+    // implicitly by a dotted key. Used to reject redefinition
+    // the way TOML requires.
+    explicit_tables: Vec<str>
+    ashas_sign: Vec<str>
+    dotted_tables: Vec<str>
+}
+
+// Parse a complete TOML document. The result is always a
+// TomlValue.Table (possibly empty).
+pulse toml_parse(text: str) -> Result<TomlValue, TomlError> {
+    atom p = spawn TomlParser {
+        src: text,
+        pos: 0,
+        depth: 0,
+        explicit_tables: spawn Vec<str> { },
+        ashas_sign: spawn Vec<str> { },
+        dotted_tables: spawn Vec<str> { }
+    }
+    shadow root = toml_table_empty()
+    shadow cur_path: Vec<str> = spawn Vec<str> { }
+    shadow cur_is_array_elem = false
+    while true {
+        tomlx_skip_blank(p)
+        if p.pos >= p.src.len() {
+            return Result.Ok(root)
+        }
+        atom b = tomlx_peek(p)
+        if b == 91 {
+            // Table or array-of-tables header.
+            atom header = tomlx_parse_header(p)?
+            atom segs = header.names
+            if header.is_array {
+                atom next = tomlx_append_array_table(p, root, segs)?
+                root = next
+                cur_path = segs
+                cur_is_array_elem = true
+            } else {
+                atom next2 = tomlx_ensure_table(p, root, segs)?
+                root = next2
+                cur_path = segs
+                cur_is_array_elem = false
+            }
+        } else {
+            // key = value, relative to the current table.
+            atom key_segs = tomlx_parse_key(p)?
+            tomlx_skip_inline_ws(p)
+            if tomlx_peek(p) != 61 {
+                return Result.Err(tomlx_err(p, "expected '=' after key"))
+            }
+            p.pos += 1
+            tomlx_skip_inline_ws(p)
+            atom value = tomlx_parse_value(p)?
+            atom full = tomlx_join_path(cur_path, key_segs)
+            atom next3 = tomlx_insert(p, root, cur_path, cur_is_array_elem, key_segs, value)?
+            root = next3
+            p.ashas_sign.push(tomlx_path_key(full))
+            // Intermediate tables created by a dotted key may
+            // not later be defined by a header (TOML rule).
+            shadow d = 1
+            while d < key_segs.len() {
+                atom partial = tomlx_take_path(full, cur_path.len() + d)
+                p.dotted_tables.push(tomlx_path_key(partial))
+                d += 1
+            }
+        }
+        // After an entry: optional comment, then a newline
+        // (or end of input) is required.
+        tomlx_skip_inline_ws(p)
+        if tomlx_peek(p) == 35 {
+            tomlx_skip_comment(p)
+        }
+        if p.pos < p.src.len() {
+            atom eol = tomlx_peek(p)
+            if eol == 10 {
+                p.pos += 1
+            } elif eol == 13 {
+                p.pos += 1
+                if tomlx_peek(p) == 10 { p.pos += 1 }
+            } else {
+                return Result.Err(tomlx_err(p, "expected a newline after the entry"))
+            }
+        }
+    }
+    return Result.Ok(root)
+}
+
+// ------------------------------------------------------------ parser plumbing
+
+forge TomlHeader {
+    names: Vec<str>
+    is_array: bool
+}
+
+pulse tomlx_err(p: ref TomlParser, message: str) -> TomlError {
+    shadow line = 1
+    shadow i = 0
+    shadow stop = p.pos
+    if stop > p.src.len() { stop = p.src.len() }
+    while i < stop {
+        if cast(p.src.byte_at(i), int) == 10 { line += 1 }
+        i += 1
+    }
+    return spawn TomlError { line: line, message: message }
+}
+
+pulse tomlx_peek(p: ref TomlParser) -> int {
+    if p.pos >= p.src.len() { return -1 }
+    return cast(p.src.byte_at(p.pos), int)
+}
+
+pulse tomlx_peek_at(p: ref TomlParser, offset: int) -> int {
+    if p.pos + offset >= p.src.len() { return -1 }
+    return cast(p.src.byte_at(p.pos + offset), int)
+}
+
+pulse tomlx_skip_inline_ws(p: mut_ref TomlParser) {
+    while tomlx_peek(p) == 32 || tomlx_peek(p) == 9 {
+        p.pos += 1
+    }
+}
+
+pulse tomlx_skip_comment(p: mut_ref TomlParser) {
+    while p.pos < p.src.len() && tomlx_peek(p) != 10 {
+        p.pos += 1
+    }
+}
+
+// Whitespace, newlines, and whole comment lines between
+// entries.
+pulse tomlx_skip_blank(p: mut_ref TomlParser) {
+    shadow done = false
+    while p.pos < p.src.len() && !done {
+        atom b = tomlx_peek(p)
+        if b == 32 || b == 9 || b == 10 || b == 13 {
+            p.pos += 1
+        } elif b == 35 {
+            tomlx_skip_comment(p)
+        } else {
+            done = true
+        }
+    }
+}
+
+pulse tomlx_path_key(segs: ref Vec<str>) -> str {
+    shadow out = ""
+    shadow i = 0
+    while i < segs.len() {
+        if i > 0 { out = out + "\u{1}" }
+        out = out + segs.get(i)
+        i += 1
+    }
+    return out
+}
+
+pulse tomlx_join_path(a: ref Vec<str>, b: ref Vec<str>) -> Vec<str> {
+    atom out: Vec<str> = spawn Vec<str> { }
+    shadow i = 0
+    while i < a.len() {
+        out.push(a.get(i))
+        i += 1
+    }
+    shadow j = 0
+    while j < b.len() {
+        out.push(b.get(j))
+        j += 1
+    }
+    return out
+}
+
+pulse tomlx_take_path(segs: ref Vec<str>, count: int) -> Vec<str> {
+    atom out: Vec<str> = spawn Vec<str> { }
+    shadow i = 0
+    while i < count && i < segs.len() {
+        out.push(segs.get(i))
+        i += 1
+    }
+    return out
+}
+
+pulse tomlx_drop_path(segs: ref Vec<str>, count: int) -> Vec<str> {
+    atom out: Vec<str> = spawn Vec<str> { }
+    shadow i = count
+    while i < segs.len() {
+        out.push(segs.get(i))
+        i += 1
+    }
+    return out
+}
+
+pulse tomlx_str_vec_has(v: ref Vec<str>, s: str) -> bool {
+    shadow i = 0
+    while i < v.len() {
+        if v.get(i) == s { return true }
+        i += 1
+    }
+    return false
+}
+
+// ------------------------------------------------------------ keys and headers
+
+pulse tomlx_is_bare_key_byte(b: int) -> bool {
+    return (b >= 65 && b <= 90) || (b >= 97 && b <= 122)
+        || (b >= 48 && b <= 57) || b == 95 || b == 45
+}
+
+// One key segment: bare, "basic", or 'literal'.
+pulse tomlx_parse_key_segment(p: mut_ref TomlParser) -> Result<str, TomlError> {
+    tomlx_skip_inline_ws(p)
+    atom b = tomlx_peek(p)
+    if b == 34 {
+        return tomlx_parse_basic_string(p)
+    }
+    if b == 39 {
+        return tomlx_parse_literal_string(p)
+    }
+    shadow start = p.pos
+    while tomlx_is_bare_key_byte(tomlx_peek(p)) {
+        p.pos += 1
+    }
+    if p.pos == start {
+        return Result.Err(tomlx_err(p, "expected a key"))
+    }
+    return Result.Ok(p.src.slice(start, p.pos))
+}
+
+// A dotted key: segment ('.' segment)*
+pulse tomlx_parse_key(p: mut_ref TomlParser) -> Result<Vec<str>, TomlError> {
+    atom segs: Vec<str> = spawn Vec<str> { }
+    while true {
+        atom seg = tomlx_parse_key_segment(p)?
+        segs.push(seg)
+        tomlx_skip_inline_ws(p)
+        if tomlx_peek(p) == 46 {
+            p.pos += 1
+        } else {
+            return Result.Ok(segs)
+        }
+    }
+    return Result.Ok(segs)
+}
+
+pulse tomlx_parse_header(p: mut_ref TomlParser) -> Result<TomlHeader, TomlError> {
+    p.pos += 1
+    shadow is_array = false
+    if tomlx_peek(p) == 91 {
+        is_array = true
+        p.pos += 1
+    }
+    atom segs = tomlx_parse_key(p)?
+    tomlx_skip_inline_ws(p)
+    if tomlx_peek(p) != 93 {
+        return Result.Err(tomlx_err(p, "expected ']' to close the table header"))
+    }
+    p.pos += 1
+    if is_array {
+        if tomlx_peek(p) != 91 && tomlx_peek(p) != 93 {
+            return Result.Err(tomlx_err(p, "expected ']]' to close the array-of-tables header"))
+        }
+        if tomlx_peek(p) != 93 {
+            return Result.Err(tomlx_err(p, "expected ']]' to close the array-of-tables header"))
+        }
+        p.pos += 1
+    }
+    return Result.Ok(spawn TomlHeader { names: segs, is_array: is_array })
+}
+
+// ------------------------------------------------------------ document building
+// Each builder returns a NEW root value; conflicts are Err.
+
+pulse tomlx_insert(p: mut_ref TomlParser, root: ref TomlValue, cur_path: ref Vec<str>, cur_is_array_elem: bool, key_segs: ref Vec<str>, value: ref TomlValue) -> Result<TomlValue, TomlError> {
+    atom full = tomlx_join_path(cur_path, key_segs)
+    if tomlx_str_vec_has(p.ashas_sign, tomlx_path_key(full)) {
+        return Result.Err(tomlx_err(p, f"duplicate key '{tomlx_display_path(full)}'"))
+    }
+    // Navigate to the current table, then insert the key path.
+    return tomlx_insert_at(p, root, cur_path, 0, cur_is_array_elem, key_segs, value)
+}
+
+pulse tomlx_display_path(segs: ref Vec<str>) -> str {
+    return str_join(segs, ".")
+}
+
+// Walk `cur_path` from `root` (descending into the last
+// element of an array-of-tables when the final segment is
+// one), then insert `key_segs` -> `value` there.
+pulse tomlx_insert_at(p: mut_ref TomlParser, node: ref TomlValue, cur_path: ref Vec<str>, at: int, cur_is_array_elem: bool, key_segs: ref Vec<str>, value: ref TomlValue) -> Result<TomlValue, TomlError> {
+    if at >= cur_path.len() {
+        if cur_is_array_elem {
+            // node is the array; insert into its last table.
+            probe node {
+                diverge TomlValue.Arr(items) -> {
+                    if items.len() == 0 {
+                        return Result.Err(tomlx_err(p, "array of tables is empty"))
+                    }
+                    atom last = items.get(items.len() - 1)
+                    atom next = tomlx_insert_key(p, last, key_segs, 0, value)?
+                    return Result.Ok(TomlValue.Arr(tomlx_arr_replaced(items, items.len() - 1, next)))
+                }
+            }
+            return Result.Err(tomlx_err(p, "expected an array of tables"))
+        }
+        return tomlx_insert_key(p, node, key_segs, 0, value)
+    }
+    atom seg = cur_path.get(at)
+    probe node {
+        diverge TomlValue.Table(fields) -> {
+            if !tomlx_map_has(fields, seg) {
+                return Result.Err(tomlx_err(p, f"table '{seg}' does not exist"))
+            }
+            atom child = tomlx_fields_get(fields, seg)
+            atom next2 = tomlx_insert_at(p, child, cur_path, at + 1, cur_is_array_elem, key_segs, value)?
+            return Result.Ok(TomlValue.Table(tomlx_set_copy(fields, seg, next2)))
+        }
+        diverge TomlValue.Arr(items) -> {
+            // An intermediate array-of-tables segment: the
+            // current table lives in its last element.
+            if items.len() == 0 {
+                return Result.Err(tomlx_err(p, "array of tables is empty"))
+            }
+            atom last2 = items.get(items.len() - 1)
+            atom next3 = tomlx_insert_at(p, last2, cur_path, at, cur_is_array_elem, key_segs, value)?
+            return Result.Ok(TomlValue.Arr(tomlx_arr_replaced(items, items.len() - 1, next3)))
+        }
+    }
+    return Result.Err(tomlx_err(p, f"'{seg}' is not a table"))
+}
+
+// Insert a (possibly dotted) key into a table, creating
+// intermediate tables. Existing values are never silently
+// overwritten: a duplicate final key or a scalar in the way
+// is an error.
+pulse tomlx_insert_key(p: mut_ref TomlParser, node: ref TomlValue, key_segs: ref Vec<str>, at: int, value: ref TomlValue) -> Result<TomlValue, TomlError> {
+    atom seg = key_segs.get(at)
+    probe node {
+        diverge TomlValue.Table(fields) -> {
+            if at == key_segs.len() - 1 {
+                if tomlx_map_has(fields, seg) {
+                    return Result.Err(tomlx_err(p, f"duplicate key '{seg}'"))
+                }
+                return Result.Ok(TomlValue.Table(tomlx_set_copy(fields, seg, value)))
+            }
+            shadow child = toml_table_empty()
+            if tomlx_map_has(fields, seg) {
+                child = tomlx_fields_get(fields, seg)
+                if !toml_is_table(child) {
+                    return Result.Err(tomlx_err(p, f"key '{seg}' conflicts with an earlier value"))
+                }
+            }
+            atom next = tomlx_insert_key(p, child, key_segs, at + 1, value)?
+            return Result.Ok(TomlValue.Table(tomlx_set_copy(fields, seg, next)))
+        }
+    }
+    return Result.Err(tomlx_err(p, "expected a table"))
+}
+
+pulse tomlx_arr_replaced(items: ref Vec<TomlValue>, i: int, value: ref TomlValue) -> Vec<TomlValue> {
+    atom out: Vec<TomlValue> = spawn Vec<TomlValue> { }
+    shadow k = 0
+    while k < items.len() {
+        if k == i {
+            out.push(value)
+        } else {
+            atom el = items.get(k)
+            out.push(el)
+        }
+        k += 1
+    }
+    return out
+}
+
+// [a.b.c]: create intermediate tables as needed; the final
+// table must not already be explicitly defined, ashas_sign as
+// a value, or created by a dotted key.
+pulse tomlx_ensure_table(p: mut_ref TomlParser, root: ref TomlValue, segs: ref Vec<str>) -> Result<TomlValue, TomlError> {
+    atom key = tomlx_path_key(segs)
+    if tomlx_str_vec_has(p.explicit_tables, key) {
+        return Result.Err(tomlx_err(p, f"table '{tomlx_display_path(segs)}' is already defined"))
+    }
+    if tomlx_str_vec_has(p.ashas_sign, key) || tomlx_str_vec_has(p.dotted_tables, key) {
+        return Result.Err(tomlx_err(p, f"table '{tomlx_display_path(segs)}' conflicts with an earlier key"))
+    }
+    // No ancestor may be an ashas_sign value either (e.g.
+    // `a = {}` followed by `[a.b]`).
+    shadow d = 1
+    while d < segs.len() {
+        atom ancestor = tomlx_take_path(segs, d)
+        if tomlx_str_vec_has(p.ashas_sign, tomlx_path_key(ancestor)) {
+            return Result.Err(tomlx_err(p, f"table '{tomlx_display_path(segs)}' conflicts with an earlier key"))
+        }
+        d += 1
+    }
+    atom next = tomlx_ensure_at(p, root, segs, 0)?
+    p.explicit_tables.push(key)
+    return Result.Ok(next)
+}
+
+pulse tomlx_ensure_at(p: mut_ref TomlParser, node: ref TomlValue, segs: ref Vec<str>, at: int) -> Result<TomlValue, TomlError> {
+    if at >= segs.len() {
+        if toml_is_table(node) {
+            return Result.Ok(node)
+        }
+        return Result.Err(tomlx_err(p, "table header conflicts with an earlier value"))
+    }
+    atom seg = segs.get(at)
+    probe node {
+        diverge TomlValue.Table(fields) -> {
+            shadow child = toml_table_empty()
+            if tomlx_map_has(fields, seg) {
+                child = tomlx_fields_get(fields, seg)
+            }
+            atom next = tomlx_ensure_at(p, child, segs, at + 1)?
+            return Result.Ok(TomlValue.Table(tomlx_set_copy(fields, seg, next)))
+        }
+        diverge TomlValue.Arr(items) -> {
+            // [arr.sub] after [[arr]]: sub lives in the last
+            // element. The segment is not consumed here.
+            if items.len() == 0 {
+                return Result.Err(tomlx_err(p, "array of tables is empty"))
+            }
+            atom last = items.get(items.len() - 1)
+            atom next2 = tomlx_ensure_at(p, last, segs, at)?
+            return Result.Ok(TomlValue.Arr(tomlx_arr_replaced(items, items.len() - 1, next2)))
+        }
+    }
+    return Result.Err(tomlx_err(p, f"'{seg}' is not a table"))
+}
+
+// [[a.b]]: append a fresh table to the array at the path,
+// creating the array (and intermediate tables) as needed.
+// A static array value at that path is a conflict.
+pulse tomlx_append_array_table(p: mut_ref TomlParser, root: ref TomlValue, segs: ref Vec<str>) -> Result<TomlValue, TomlError> {
+    atom key = tomlx_path_key(segs)
+    if tomlx_str_vec_has(p.ashas_sign, key) || tomlx_str_vec_has(p.dotted_tables, key) {
+        return Result.Err(tomlx_err(p, f"array of tables '{tomlx_display_path(segs)}' conflicts with an earlier key"))
+    }
+    shadow d = 1
+    while d < segs.len() {
+        atom ancestor = tomlx_take_path(segs, d)
+        if tomlx_str_vec_has(p.ashas_sign, tomlx_path_key(ancestor)) {
+            return Result.Err(tomlx_err(p, f"array of tables '{tomlx_display_path(segs)}' conflicts with an earlier key"))
+        }
+        d += 1
+    }
+    atom next = tomlx_append_at(p, root, segs, 0)?
+    // A fresh array element starts with a clean slate: keys
+    // and sub-tables recorded under this path belonged to the
+    // previous element, so the same names may be used again.
+    tomlx_purge_under(p, segs)
+    return Result.Ok(next)
+}
+
+pulse tomlx_purge_under(p: mut_ref TomlParser, segs: ref Vec<str>) {
+    atom prefix = tomlx_path_key(segs) + "\u{1}"
+    p.ashas_sign = tomlx_without_prefix(p.ashas_sign, prefix)
+    p.explicit_tables = tomlx_without_prefix(p.explicit_tables, prefix)
+    p.dotted_tables = tomlx_without_prefix(p.dotted_tables, prefix)
+}
+
+pulse tomlx_without_prefix(v: ref Vec<str>, prefix: str) -> Vec<str> {
+    atom out: Vec<str> = spawn Vec<str> { }
+    shadow i = 0
+    while i < v.len() {
+        atom entry = v.get(i)
+        if !str_starts_with(entry, prefix) {
+            out.push(entry)
+        }
+        i += 1
+    }
+    return out
+}
+
+pulse tomlx_append_at(p: mut_ref TomlParser, node: ref TomlValue, segs: ref Vec<str>, at: int) -> Result<TomlValue, TomlError> {
+    atom seg = segs.get(at)
+    atom last_seg = at == segs.len() - 1
+    probe node {
+        diverge TomlValue.Table(fields) -> {
+            if last_seg {
+                shadow arr = toml_array_empty()
+                if tomlx_map_has(fields, seg) {
+                    arr = tomlx_fields_get(fields, seg)
+                    if !toml_is_array(arr) {
+                        return Result.Err(tomlx_err(p, f"'{seg}' is not an array of tables"))
+                    }
+                    // Every existing element must be a table
+                    // (a static array of scalars conflicts).
+                    atom existing = tomlx_arr_items(arr)
+                    shadow i = 0
+                    while i < existing.len() {
+                        atom el = existing.get(i)
+                        if !toml_is_table(el) {
+                            return Result.Err(tomlx_err(p, f"'{seg}' is not an array of tables"))
+                        }
+                        i += 1
+                    }
+                }
+                atom grown = toml_push(arr, toml_table_empty())
+                probe grown {
+                    diverge Option.Some(next_arr) -> {
+                        return Result.Ok(TomlValue.Table(tomlx_set_copy(fields, seg, next_arr)))
+                    }
+                    diverge Option.None -> {
+                        return Result.Err(tomlx_err(p, f"'{seg}' is not an array of tables"))
+                    }
+                }
+            }
+            shadow child = toml_table_empty()
+            if tomlx_map_has(fields, seg) {
+                child = tomlx_fields_get(fields, seg)
+            }
+            atom next = tomlx_append_at(p, child, segs, at + 1)?
+            return Result.Ok(TomlValue.Table(tomlx_set_copy(fields, seg, next)))
+        }
+        diverge TomlValue.Arr(items) -> {
+            if items.len() == 0 {
+                return Result.Err(tomlx_err(p, "array of tables is empty"))
+            }
+            atom last = items.get(items.len() - 1)
+            atom next2 = tomlx_append_at(p, last, segs, at)?
+            return Result.Ok(TomlValue.Arr(tomlx_arr_replaced(items, items.len() - 1, next2)))
+        }
+    }
+    return Result.Err(tomlx_err(p, f"'{seg}' is not a table"))
+}
+
+pulse tomlx_arr_items(v: ref TomlValue) -> Vec<TomlValue> {
+    probe v {
+        diverge TomlValue.Arr(items) -> { return items }
+    }
+    atom empty: Vec<TomlValue> = spawn Vec<TomlValue> { }
+    return empty
+}
+
+// ------------------------------------------------------------ values
+
+pulse tomlx_parse_value(p: mut_ref TomlParser) -> Result<TomlValue, TomlError> {
+    p.depth += 1
+    if p.depth > 128 {
+        p.depth -= 1
+        return Result.Err(tomlx_err(p, "value nesting too deep"))
+    }
+    atom result = tomlx_parse_value_inner(p)
+    p.depth -= 1
+    return result
+}
+
+pulse tomlx_parse_value_inner(p: mut_ref TomlParser) -> Result<TomlValue, TomlError> {
+    atom b = tomlx_peek(p)
+    if b < 0 {
+        return Result.Err(tomlx_err(p, "expected a value"))
+    }
+    if b == 34 {
+        if tomlx_peek_at(p, 1) == 34 && tomlx_peek_at(p, 2) == 34 {
+            atom s = tomlx_parse_multiline_basic(p)?
+            return Result.Ok(TomlValue.Str(s))
+        }
+        atom s2 = tomlx_parse_basic_string(p)?
+        return Result.Ok(TomlValue.Str(s2))
+    }
+    if b == 39 {
+        if tomlx_peek_at(p, 1) == 39 && tomlx_peek_at(p, 2) == 39 {
+            atom s3 = tomlx_parse_multiline_literal(p)?
+            return Result.Ok(TomlValue.Str(s3))
+        }
+        atom s4 = tomlx_parse_literal_string(p)?
+        return Result.Ok(TomlValue.Str(s4))
+    }
+    if b == 91 {
+        return tomlx_parse_array(p)
+    }
+    if b == 123 {
+        return tomlx_parse_inline_table(p)
+    }
+    return tomlx_parse_bare_value(p)
+}
+
+pulse tomlx_parse_array(p: mut_ref TomlParser) -> Result<TomlValue, TomlError> {
+    p.pos += 1
+    atom items: Vec<TomlValue> = spawn Vec<TomlValue> { }
+    while true {
+        tomlx_skip_blank(p)
+        if tomlx_peek(p) == 93 {
+            p.pos += 1
+            return Result.Ok(TomlValue.Arr(items))
+        }
+        if p.pos >= p.src.len() {
+            return Result.Err(tomlx_err(p, "unterminated array"))
+        }
+        atom value = tomlx_parse_value(p)?
+        items.push(value)
+        tomlx_skip_blank(p)
+        atom b = tomlx_peek(p)
+        if b == 44 {
+            p.pos += 1
+        } elif b == 93 {
+            p.pos += 1
+            return Result.Ok(TomlValue.Arr(items))
+        } else {
+            return Result.Err(tomlx_err(p, "expected ',' or ']' in array"))
+        }
+    }
+    return Result.Err(tomlx_err(p, "unterminated array"))
+}
+
+pulse tomlx_parse_inline_table(p: mut_ref TomlParser) -> Result<TomlValue, TomlError> {
+    p.pos += 1
+    shadow table = toml_table_empty()
+    tomlx_skip_inline_ws(p)
+    if tomlx_peek(p) == 125 {
+        p.pos += 1
+        return Result.Ok(table)
+    }
+    while true {
+        atom key_segs = tomlx_parse_key(p)?
+        tomlx_skip_inline_ws(p)
+        if tomlx_peek(p) != 61 {
+            return Result.Err(tomlx_err(p, "expected '=' in inline table"))
+        }
+        p.pos += 1
+        tomlx_skip_inline_ws(p)
+        atom value = tomlx_parse_value(p)?
+        atom next = tomlx_insert_key(p, table, key_segs, 0, value)?
+        table = next
+        tomlx_skip_inline_ws(p)
+        atom b = tomlx_peek(p)
+        if b == 44 {
+            p.pos += 1
+            tomlx_skip_inline_ws(p)
+            if tomlx_peek(p) == 125 {
+                return Result.Err(tomlx_err(p, "trailing comma in inline table"))
+            }
+        } elif b == 125 {
+            p.pos += 1
+            return Result.Ok(table)
+        } else {
+            return Result.Err(tomlx_err(p, "expected ',' or '}' in inline table"))
+        }
+    }
+    return Result.Err(tomlx_err(p, "unterminated inline table"))
+}
+
+// ------------------------------------------------------------ strings
+
+pulse tomlx_parse_basic_string(p: mut_ref TomlParser) -> Result<str, TomlError> {
+    p.pos += 1
+    shadow out = ""
+    while true {
+        if p.pos >= p.src.len() {
+            return Result.Err(tomlx_err(p, "unterminated string"))
+        }
+        atom b = tomlx_peek(p)
+        if b == 34 {
+            p.pos += 1
+            return Result.Ok(out)
+        }
+        if b == 10 || b == 13 {
+            return Result.Err(tomlx_err(p, "newline in string"))
+        }
+        if b < 32 && b != 9 {
+            return Result.Err(tomlx_err(p, "control character in string"))
+        }
+        if b == 92 {
+            atom esc = tomlx_parse_escape(p)?
+            out = out + esc
+        } else {
+            out = out + p.src.slice(p.pos, p.pos + 1)
+            p.pos += 1
+        }
+    }
+    return Result.Err(tomlx_err(p, "unterminated string"))
+}
+
+pulse tomlx_parse_literal_string(p: mut_ref TomlParser) -> Result<str, TomlError> {
+    p.pos += 1
+    shadow start = p.pos
+    while true {
+        if p.pos >= p.src.len() {
+            return Result.Err(tomlx_err(p, "unterminated string"))
+        }
+        atom b = tomlx_peek(p)
+        if b == 39 {
+            atom out = p.src.slice(start, p.pos)
+            p.pos += 1
+            return Result.Ok(out)
+        }
+        if b == 10 || b == 13 {
+            return Result.Err(tomlx_err(p, "newline in string"))
+        }
+        if b < 32 && b != 9 {
+            return Result.Err(tomlx_err(p, "control character in string"))
+        }
+        p.pos += 1
+    }
+    return Result.Err(tomlx_err(p, "unterminated string"))
+}
+
+pulse tomlx_parse_multiline_basic(p: mut_ref TomlParser) -> Result<str, TomlError> {
+    p.pos += 3
+    // A newline immediately after the opening delimiter is
+    // trimmed (TOML rule).
+    if tomlx_peek(p) == 10 {
+        p.pos += 1
+    } elif tomlx_peek(p) == 13 && tomlx_peek_at(p, 1) == 10 {
+        p.pos += 2
+    }
+    shadow out = ""
+    while true {
+        if p.pos >= p.src.len() {
+            return Result.Err(tomlx_err(p, "unterminated multiline string"))
+        }
+        if tomlx_peek(p) == 34 && tomlx_peek_at(p, 1) == 34 && tomlx_peek_at(p, 2) == 34 {
+            p.pos += 3
+            return Result.Ok(out)
+        }
+        atom b = tomlx_peek(p)
+        if b == 92 {
+            // Line-ending backslash: skip it and all following
+            // whitespace including newlines.
+            shadow q = p.pos + 1
+            while q < p.src.len() && (cast(p.src.byte_at(q), int) == 32 || cast(p.src.byte_at(q), int) == 9) {
+                q += 1
+            }
+            if q < p.src.len() && (cast(p.src.byte_at(q), int) == 10 || cast(p.src.byte_at(q), int) == 13) {
+                p.pos = q
+                while p.pos < p.src.len() {
+                    atom w = tomlx_peek(p)
+                    if w == 32 || w == 9 || w == 10 || w == 13 {
+                        p.pos += 1
+                    } else {
+                        break
+                    }
+                }
+            } else {
+                atom esc = tomlx_parse_escape(p)?
+                out = out + esc
+            }
+        } else {
+            out = out + p.src.slice(p.pos, p.pos + 1)
+            p.pos += 1
+        }
+    }
+    return Result.Err(tomlx_err(p, "unterminated multiline string"))
+}
+
+pulse tomlx_parse_multiline_literal(p: mut_ref TomlParser) -> Result<str, TomlError> {
+    p.pos += 3
+    if tomlx_peek(p) == 10 {
+        p.pos += 1
+    } elif tomlx_peek(p) == 13 && tomlx_peek_at(p, 1) == 10 {
+        p.pos += 2
+    }
+    shadow start = p.pos
+    while true {
+        if p.pos >= p.src.len() {
+            return Result.Err(tomlx_err(p, "unterminated multiline string"))
+        }
+        if tomlx_peek(p) == 39 && tomlx_peek_at(p, 1) == 39 && tomlx_peek_at(p, 2) == 39 {
+            atom out = p.src.slice(start, p.pos)
+            p.pos += 3
+            return Result.Ok(out)
+        }
+        p.pos += 1
+    }
+    return Result.Err(tomlx_err(p, "unterminated multiline string"))
+}
+
+// At a backslash: consume one escape sequence, return the
+// decoded text.
+pulse tomlx_parse_escape(p: mut_ref TomlParser) -> Result<str, TomlError> {
+    p.pos += 1
+    if p.pos >= p.src.len() {
+        return Result.Err(tomlx_err(p, "unterminated escape"))
+    }
+    atom esc = tomlx_peek(p)
+    p.pos += 1
+    if esc == 34 { return Result.Ok("\"") }
+    if esc == 92 { return Result.Ok("\\") }
+    if esc == 98 { return Result.Ok("\u{8}") }
+    if esc == 101 { return Result.Ok("\u{1b}") }
+    if esc == 102 { return Result.Ok("\u{c}") }
+    if esc == 110 { return Result.Ok("\n") }
+    if esc == 114 { return Result.Ok("\r") }
+    if esc == 116 { return Result.Ok("\t") }
+    if esc == 117 {
+        atom cp = tomlx_parse_hex_digits(p, 4)?
+        return tomlx_codepoint_str(p, cp)
+    }
+    if esc == 85 {
+        atom cp2 = tomlx_parse_hex_digits(p, 8)?
+        return tomlx_codepoint_str(p, cp2)
+    }
+    if esc == 120 {
+        atom cp3 = tomlx_parse_hex_digits(p, 2)?
+        return tomlx_codepoint_str(p, cp3)
+    }
+    return Result.Err(tomlx_err(p, "invalid escape character"))
+}
+
+pulse tomlx_codepoint_str(p: ref TomlParser, cp: int) -> Result<str, TomlError> {
+    if cp < 0 || cp > 1114111 || (cp >= 55296 && cp <= 57343) {
+        return Result.Err(tomlx_err(p, "escape is not a Unicode scalar value"))
+    }
+    return Result.Ok(char_to_str(cast(cp, char)))
+}
+
+pulse tomlx_parse_hex_digits(p: mut_ref TomlParser, count: int) -> Result<int, TomlError> {
+    if p.pos + count > p.src.len() {
+        return Result.Err(tomlx_err(p, "incomplete unicode escape"))
+    }
+    shadow v = 0
+    shadow i = 0
+    while i < count {
+        atom b = cast(p.src.byte_at(p.pos + i), int)
+        shadow d = -1
+        if b >= 48 && b <= 57 { d = b - 48 }
+        elif b >= 97 && b <= 102 { d = b - 87 }
+        elif b >= 65 && b <= 70 { d = b - 55 }
+        if d < 0 {
+            return Result.Err(tomlx_err(p, "invalid hex digit in unicode escape"))
+        }
+        v = v * 16 + d
+        i += 1
+    }
+    p.pos += count
+    return Result.Ok(v)
+}
+
+// ------------------------------------------------------------ bare values
+// Booleans, numbers, datetimes: read one token up to a
+// delimiter, then classify strictly.
+
+pulse tomlx_parse_bare_value(p: mut_ref TomlParser) -> Result<TomlValue, TomlError> {
+    shadow start = p.pos
+    while p.pos < p.src.len() {
+        atom b = tomlx_peek(p)
+        if b == 32 || b == 9 || b == 10 || b == 13 || b == 44
+            || b == 93 || b == 125 || b == 35 {
+            break
+        }
+        p.pos += 1
+    }
+    atom token = p.src.slice(start, p.pos)
+    if token.len() == 0 {
+        return Result.Err(tomlx_err(p, "expected a value"))
+    }
+    // A datetime may contain a space instead of 'T'
+    // (1979-05-27 07:32:00Z): if the token is a bare date and
+    // a time follows after exactly one space, join them.
+    if tomlx_is_date_shape(token) && tomlx_peek(p) == 32 {
+        atom save = p.pos
+        shadow q = p.pos + 1
+        shadow time_text = ""
+        while q < p.src.len() {
+            atom tb = cast(p.src.byte_at(q), int)
+            if tb == 32 || tb == 9 || tb == 10 || tb == 13 || tb == 44
+                || tb == 93 || tb == 125 || tb == 35 {
+                break
+            }
+            time_text = time_text + p.src.slice(q, q + 1)
+            q += 1
+        }
+        if tomlx_is_time_shape(time_text) {
+            p.pos = q
+            return Result.Ok(TomlValue.Datetime(token + " " + time_text))
+        }
+        p.pos = save
+    }
+    return tomlx_classify_bare(p, token)
+}
+
+pulse tomlx_classify_bare(p: ref TomlParser, token: str) -> Result<TomlValue, TomlError> {
+    if token == "true" { return Result.Ok(TomlValue.Bool(true)) }
+    if token == "false" { return Result.Ok(TomlValue.Bool(false)) }
+    if token == "inf" || token == "+inf" {
+        return Result.Ok(TomlValue.Float(tomlx_inf()))
+    }
+    if token == "-inf" {
+        return Result.Ok(TomlValue.Float(0.0 - tomlx_inf()))
+    }
+    if token == "nan" || token == "+nan" || token == "-nan" {
+        return Result.Ok(TomlValue.Float(tomlx_nan()))
+    }
+    if tomlx_is_datetime_shape(token) {
+        return Result.Ok(TomlValue.Datetime(token))
+    }
+    atom as_int = tomlx_parse_int_token(token)
+    probe as_int {
+        diverge Option.Some(n) -> { return Result.Ok(TomlValue.Int(n)) }
+        diverge Option.None -> { }
+    }
+    atom as_float = tomlx_parse_float_token(token)
+    probe as_float {
+        diverge Option.Some(x) -> { return Result.Ok(TomlValue.Float(x)) }
+        diverge Option.None -> { }
+    }
+    return Result.Err(tomlx_err(p, f"invalid value '{token}'"))
+}
+
+pulse tomlx_inf() -> float {
+    shadow big = 1.0e308
+    return big * 10.0
+}
+
+pulse tomlx_nan() -> float {
+    atom inf = tomlx_inf()
+    return inf - inf
+}
+
+// ---- datetime shape (validation is structural, with
+// month/day/hour/minute/second ranges; no calendar math)
+
+pulse tomlx_digit_at(s: str, i: int) -> bool {
+    if i < 0 || i >= s.len() { return false }
+    atom b = cast(s.byte_at(i), int)
+    return b >= 48 && b <= 57
+}
+
+pulse tomlx_two_digits(s: str, i: int) -> int {
+    return (cast(s.byte_at(i), int) - 48) * 10 + (cast(s.byte_at(i + 1), int) - 48)
+}
+
+pulse tomlx_is_date_shape(s: str) -> bool {
+    if s.len() != 10 { return false }
+    shadow i = 0
+    while i < 10 {
+        if i == 4 || i == 7 {
+            if cast(s.byte_at(i), int) != 45 { return false }
+        } elif !tomlx_digit_at(s, i) {
+            return false
+        }
+        i += 1
+    }
+    atom month = tomlx_two_digits(s, 5)
+    atom day = tomlx_two_digits(s, 8)
+    return month >= 1 && month <= 12 && day >= 1 && day <= 31
+}
+
+// HH:MM:SS with optional .fraction and Z / ±HH:MM offset.
+pulse tomlx_is_time_shape(s: str) -> bool {
+    if s.len() < 8 { return false }
+    if !tomlx_digit_at(s, 0) || !tomlx_digit_at(s, 1)
+        || cast(s.byte_at(2), int) != 58
+        || !tomlx_digit_at(s, 3) || !tomlx_digit_at(s, 4)
+        || cast(s.byte_at(5), int) != 58
+        || !tomlx_digit_at(s, 6) || !tomlx_digit_at(s, 7) {
+        return false
+    }
+    atom hour = tomlx_two_digits(s, 0)
+    atom minute = tomlx_two_digits(s, 3)
+    atom second = tomlx_two_digits(s, 6)
+    if hour > 23 || minute > 59 || second > 60 { return false }
+    shadow i = 8
+    if i < s.len() && cast(s.byte_at(i), int) == 46 {
+        i += 1
+        shadow digits = 0
+        while i < s.len() && tomlx_digit_at(s, i) {
+            i += 1
+            digits += 1
+        }
+        if digits == 0 { return false }
+    }
+    if i == s.len() { return true }
+    atom b = cast(s.byte_at(i), int)
+    if b == 90 || b == 122 {
+        return i + 1 == s.len()
+    }
+    if b == 43 || b == 45 {
+        // ±HH:MM
+        if i + 6 != s.len() { return false }
+        return tomlx_digit_at(s, i + 1) && tomlx_digit_at(s, i + 2)
+            && cast(s.byte_at(i + 3), int) == 58
+            && tomlx_digit_at(s, i + 4) && tomlx_digit_at(s, i + 5)
+    }
+    return false
+}
+
+pulse tomlx_is_datetime_shape(s: str) -> bool {
+    if tomlx_is_date_shape(s) { return true }
+    if tomlx_is_time_shape(s) { return true }
+    // YYYY-MM-DD[Tt]HH:MM:SS...
+    if s.len() > 11 {
+        atom date = s.slice(0, 10)
+        atom sep = cast(s.byte_at(10), int)
+        if tomlx_is_date_shape(date) && (sep == 84 || sep == 116) {
+            return tomlx_is_time_shape(s.slice(11, s.len()))
+        }
+    }
+    return false
+}
+
+// ---- numbers
+
+// Underscores must sit between digits (TOML rule) in the
+// digit run `s`, whose digits satisfy `kind`: 0 decimal,
+// 1 hex, 2 octal, 3 binary. Returns the cleaned digits.
+pulse tomlx_clean_digits(s: str, kind: int) -> Option<str> {
+    if s.len() == 0 { return Option.None }
+    shadow out = ""
+    shadow i = 0
+    while i < s.len() {
+        atom b = cast(s.byte_at(i), int)
+        if b == 95 {
+            // '_' needs a digit on both sides
+            if i == 0 || i == s.len() - 1 { return Option.None }
+            if cast(s.byte_at(i - 1), int) == 95 { return Option.None }
+            if cast(s.byte_at(i + 1), int) == 95 { return Option.None }
+        } elif tomlx_is_digit_kind(b, kind) {
+            out = out + s.slice(i, i + 1)
+        } else {
+            return Option.None
+        }
+        i += 1
+    }
+    if out.len() == 0 { return Option.None }
+    return Option.Some(out)
+}
+
+pulse tomlx_is_digit_kind(b: int, kind: int) -> bool {
+    if kind == 0 { return b >= 48 && b <= 57 }
+    if kind == 1 {
+        return (b >= 48 && b <= 57) || (b >= 97 && b <= 102)
+            || (b >= 65 && b <= 70)
+    }
+    if kind == 2 { return b >= 48 && b <= 55 }
+    return b == 48 || b == 49
+}
+
+pulse tomlx_digit_value(b: int) -> int {
+    if b >= 48 && b <= 57 { return b - 48 }
+    if b >= 97 && b <= 102 { return b - 87 }
+    return b - 55
+}
+
+pulse tomlx_parse_int_token(token: str) -> Option<int> {
+    shadow body = token
+    shadow negative = false
+    shadow has_sign = false
+    if str_starts_with(body, "+") {
+        has_sign = true
+        body = body.slice(1, body.len())
+    } elif str_starts_with(body, "-") {
+        has_sign = true
+        negative = true
+        body = body.slice(1, body.len())
+    }
+    // Radix forms carry no sign in TOML.
+    if str_starts_with(body, "0x") || str_starts_with(body, "0o")
+        || str_starts_with(body, "0b") {
+        if has_sign { return Option.None }
+        shadow kind = 1
+        shadow radix = 16
+        if str_starts_with(body, "0o") { kind = 2; radix = 8 }
+        if str_starts_with(body, "0b") { kind = 3; radix = 2 }
+        atom cleaned = tomlx_clean_digits(body.slice(2, body.len()), kind)
+        probe cleaned {
+            diverge Option.Some(digits) -> {
+                return tomlx_radix_value(digits, radix)
+            }
+            diverge Option.None -> { return Option.None }
+        }
+        return Option.None
+    }
+    atom cleaned2 = tomlx_clean_digits(body, 0)
+    probe cleaned2 {
+        diverge Option.Some(digits2) -> {
+            // No leading zeros (except zero itself).
+            if tomlx_has_leading_zero(digits2) {
+                return Option.None
+            }
+            shadow text = digits2
+            if negative { text = "-" + digits2 }
+            atom r = str_parse_int(text)
+            probe r {
+                diverge Result.Ok(n) -> { return Option.Some(n) }
+                diverge Result.Err(msg) -> { return Option.None }
+            }
+        }
+        diverge Option.None -> { return Option.None }
+    }
+    return Option.None
+}
+
+// TOML floats: [sign] int-part ('.' frac)? ([eE] [sign]
+// exp)? with at least one of frac/exp present, underscores
+// between digits, no leading zeros in the int part.
+pulse tomlx_parse_float_token(token: str) -> Option<float> {
+    shadow body = token
+    shadow negative = false
+    if str_starts_with(body, "+") {
+        body = body.slice(1, body.len())
+    } elif str_starts_with(body, "-") {
+        negative = true
+        body = body.slice(1, body.len())
+    }
+    // Split exponent.
+    shadow mantissa = body
+    shadow exponent = ""
+    shadow has_exp = false
+    shadow i = 0
+    while i < body.len() {
+        atom b = cast(body.byte_at(i), int)
+        if b == 101 || b == 69 {
+            mantissa = body.slice(0, i)
+            exponent = body.slice(i + 1, body.len())
+            has_exp = true
+            break
+        }
+        i += 1
+    }
+    // Split fraction.
+    shadow int_part = mantissa
+    shadow frac_part = ""
+    shadow has_frac = false
+    shadow j = 0
+    while j < mantissa.len() {
+        if cast(mantissa.byte_at(j), int) == 46 {
+            int_part = mantissa.slice(0, j)
+            frac_part = mantissa.slice(j + 1, mantissa.len())
+            has_frac = true
+            break
+        }
+        j += 1
+    }
+    if !has_frac && !has_exp { return Option.None }
+    atom clean_int = tomlx_clean_digits(int_part, 0)
+    shadow int_digits = ""
+    probe clean_int {
+        diverge Option.Some(d) -> { int_digits = d }
+        diverge Option.None -> { return Option.None }
+    }
+    if int_digits.len() > 1 && cast(int_digits.byte_at(0), int) == 48 {
+        return Option.None
+    }
+    shadow text = int_digits
+    if has_frac {
+        atom clean_frac = tomlx_clean_digits(frac_part, 0)
+        probe clean_frac {
+            diverge Option.Some(d2) -> { text = text + "." + d2 }
+            diverge Option.None -> { return Option.None }
+        }
+    }
+    if has_exp {
+        shadow exp_body = exponent
+        shadow exp_sign = ""
+        if str_starts_with(exp_body, "+") {
+            exp_body = exp_body.slice(1, exp_body.len())
+        } elif str_starts_with(exp_body, "-") {
+            exp_sign = "-"
+            exp_body = exp_body.slice(1, exp_body.len())
+        }
+        atom clean_exp = tomlx_clean_digits(exp_body, 0)
+        probe clean_exp {
+            diverge Option.Some(d3) -> { text = text + "e" + exp_sign + d3 }
+            diverge Option.None -> { return Option.None }
+        }
+    }
+    if negative { text = "-" + text }
+    atom r = str_parse_float(text)
+    probe r {
+        diverge Result.Ok(x) -> { return Option.Some(x) }
+        diverge Result.Err(msg) -> { return Option.None }
+    }
+    return Option.None
+}
+
+// Method calls on probe bindings are not lowered on every
+// backend, so string inspection of a probed value goes
+// through ordinary pulses like these.
+pulse tomlx_radix_value(digits: str, radix: int) -> Option<int> {
+    shadow acc = 0
+    shadow i = 0
+    while i < digits.len() {
+        atom d = tomlx_digit_value(cast(digits.byte_at(i), int))
+        // Overflow guard: acc*radix+d must stay in int range.
+        if acc > (9223372036854775807 - d) / radix {
+            return Option.None
+        }
+        acc = acc * radix + d
+        i += 1
+    }
+    return Option.Some(acc)
+}
+
+pulse tomlx_has_leading_zero(digits: str) -> bool {
+    return digits.len() > 1 && cast(digits.byte_at(0), int) == 48
+}

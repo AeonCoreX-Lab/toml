@@ -1,0 +1,249 @@
+// render.xh -- TomlValue -> TOML text.
+// Part of the `toml` package; see lib.xh for the overview.
+//
+// Output is deterministic: keys are sorted byte-wise at
+// every level (TOML itself does not preserve key order, and
+// neither does this package -- parsing discards it).
+// Scalar/array entries come first in each table, then
+// [sub-table] sections, then [[array-of-tables]] sections.
+// Tables nested inside an array-of-tables element are
+// written as inline tables, which is equivalent TOML and
+// round-trips through toml_parse.
+
+~link "core"
+~link "string"
+~link "collections"
+
+// Serialize a document. `doc` is expected to be a table
+// (as toml_parse returns); a non-table value serializes as
+// its bare value text, which is not a complete document.
+pulse toml_stringify(doc: ref TomlValue) -> str {
+    if toml_is_table(doc) {
+        atom empty: Vec<str> = spawn Vec<str> { }
+        return tomlx_render_table(doc, empty, true)
+    }
+    return toml_value_str(doc) + "\n"
+}
+
+// One value as TOML text: strings quoted/escaped, arrays
+// and tables inline. This is the form used on the right of
+// `key = ...`.
+pulse toml_value_str(v: ref TomlValue) -> str {
+    probe v {
+        diverge TomlValue.Str(s) -> { return tomlx_quote(s) }
+        diverge TomlValue.Int(n) -> { return f"{n}" }
+        diverge TomlValue.Float(x) -> { return tomlx_float_str(x) }
+        diverge TomlValue.Bool(b) -> { return bool_to_str(b) }
+        diverge TomlValue.Datetime(d) -> { return d }
+        diverge TomlValue.Arr(items) -> { return tomlx_arr_str(items) }
+        diverge TomlValue.Table(fields) -> { return tomlx_inline_table_str(fields) }
+    }
+    return ""
+}
+
+// ------------------------------------------------------------ private helpers
+
+pulse tomlx_arr_str(items: ref Vec<TomlValue>) -> str {
+    shadow out = "["
+    shadow i = 0
+    while i < items.len() {
+        if i > 0 { out = out + ", " }
+        atom el = items.get(i)
+        out = out + toml_value_str(el)
+        i += 1
+    }
+    return out + "]"
+}
+
+pulse tomlx_inline_table_str(fields: ref Map<str, TomlValue>) -> str {
+    atom keys = map_keys_sorted(fields)
+    if keys.len() == 0 { return "{}" }
+    shadow out = "{ "
+    shadow i = 0
+    while i < keys.len() {
+        if i > 0 { out = out + ", " }
+        atom k = keys.get(i)
+        atom val = fields.get(k)
+        out = out + tomlx_key_str(k) + " = " + toml_value_str(val)
+        i += 1
+    }
+    return out + " }"
+}
+
+// Render a table body. At the root (`is_root`) no header is
+// printed. Sub-tables become sections addressed by their
+// full path from the root.
+pulse tomlx_render_table(table: ref TomlValue, path: ref Vec<str>, is_root: bool) -> str {
+    shadow out = ""
+    if !is_root {
+        out = out + "[" + tomlx_header_path(path) + "]\n"
+    }
+    atom keys = tomlx_keys_or_empty(table)
+    // Pass 1: plain entries (scalars, arrays that are not
+    // arrays of tables, empty arrays).
+    shadow i = 0
+    while i < keys.len() {
+        atom k = keys.get(i)
+        atom val = tomlx_get_or_empty_table(table, k)
+        if !toml_is_table(val) && !tomlx_is_table_array(val) {
+            out = out + tomlx_key_str(k) + " = " + toml_value_str(val) + "\n"
+        }
+        i += 1
+    }
+    // Pass 2: sub-table sections.
+    shadow j = 0
+    while j < keys.len() {
+        atom k2 = keys.get(j)
+        atom val2 = tomlx_get_or_empty_table(table, k2)
+        if toml_is_table(val2) {
+            atom sub_path = tomlx_path_plus(path, k2)
+            out = out + "\n" + tomlx_render_table(val2, sub_path, false)
+        }
+        j += 1
+    }
+    // Pass 3: array-of-tables sections.
+    shadow m = 0
+    while m < keys.len() {
+        atom k3 = keys.get(m)
+        atom val3 = tomlx_get_or_empty_table(table, k3)
+        if tomlx_is_table_array(val3) {
+            atom sub_path2 = tomlx_path_plus(path, k3)
+            atom items = tomlx_arr_items(val3)
+            shadow n = 0
+            while n < items.len() {
+                atom el = items.get(n)
+                out = out + "\n[[" + tomlx_header_path(sub_path2) + "]]\n"
+                out = out + tomlx_render_array_element(el)
+                n += 1
+            }
+        }
+        m += 1
+    }
+    return out
+}
+
+// An array-of-tables element body: plain entries first,
+// then sub-tables and nested table-arrays as inline values
+// (a [path] header here would address the wrong element).
+pulse tomlx_render_array_element(table: ref TomlValue) -> str {
+    shadow out = ""
+    atom keys = tomlx_keys_or_empty(table)
+    shadow i = 0
+    while i < keys.len() {
+        atom k = keys.get(i)
+        atom val = tomlx_get_or_empty_table(table, k)
+        if !toml_is_table(val) && !tomlx_is_table_array(val) {
+            out = out + tomlx_key_str(k) + " = " + toml_value_str(val) + "\n"
+        }
+        i += 1
+    }
+    shadow j = 0
+    while j < keys.len() {
+        atom k2 = keys.get(j)
+        atom val2 = tomlx_get_or_empty_table(table, k2)
+        if toml_is_table(val2) || tomlx_is_table_array(val2) {
+            out = out + tomlx_key_str(k2) + " = " + toml_value_str(val2) + "\n"
+        }
+        j += 1
+    }
+    return out
+}
+
+// A non-empty array whose every element is a table renders
+// as [[...]] sections. (An empty array stays `key = []`;
+// its element kind is unknowable and TOML agrees.)
+pulse tomlx_is_table_array(v: ref TomlValue) -> bool {
+    if !toml_is_array(v) { return false }
+    atom items = tomlx_arr_items(v)
+    if items.len() == 0 { return false }
+    shadow i = 0
+    while i < items.len() {
+        atom el = items.get(i)
+        if !toml_is_table(el) { return false }
+        i += 1
+    }
+    return true
+}
+
+pulse tomlx_path_plus(path: ref Vec<str>, key: str) -> Vec<str> {
+    atom out: Vec<str> = spawn Vec<str> { }
+    shadow i = 0
+    while i < path.len() {
+        out.push(path.get(i))
+        i += 1
+    }
+    out.push(key)
+    return out
+}
+
+pulse tomlx_header_path(path: ref Vec<str>) -> str {
+    shadow out = ""
+    shadow i = 0
+    while i < path.len() {
+        if i > 0 { out = out + "." }
+        out = out + tomlx_key_str(path.get(i))
+        i += 1
+    }
+    return out
+}
+
+// Bare when the key is all [A-Za-z0-9_-] and non-empty,
+// basic-quoted otherwise.
+pulse tomlx_key_str(key: str) -> str {
+    if key.len() == 0 { return "\"\"" }
+    shadow i = 0
+    while i < key.len() {
+        atom b = cast(key.byte_at(i), int)
+        atom bare = (b >= 65 && b <= 90) || (b >= 97 && b <= 122)
+            || (b >= 48 && b <= 57) || b == 95 || b == 45
+        if !bare {
+            return tomlx_quote(key)
+        }
+        i += 1
+    }
+    return key
+}
+
+// A basic string literal: quotes, backslashes, and control
+// characters escaped; other bytes (including UTF-8) pass
+// through. Newlines become \n, so output is one line.
+pulse tomlx_quote(s: str) -> str {
+    shadow out = "\""
+    shadow i = 0
+    while i < s.len() {
+        atom b = cast(s.byte_at(i), int)
+        if b == 34 { out = out + "\\\"" }
+        elif b == 92 { out = out + "\\\\" }
+        elif b == 8 { out = out + "\\b" }
+        elif b == 9 { out = out + "\\t" }
+        elif b == 10 { out = out + "\\n" }
+        elif b == 12 { out = out + "\\f" }
+        elif b == 13 { out = out + "\\r" }
+        elif b == 27 { out = out + "\\e" }
+        elif b < 32 || b == 127 { out = out + "\\u00" + tomlx_hex2(b) }
+        else { out = out + s.slice(i, i + 1) }
+        i += 1
+    }
+    return out + "\""
+}
+
+pulse tomlx_hex2(b: int) -> str {
+    atom digits = "0123456789abcdef"
+    return digits.slice(b / 16, b / 16 + 1) + digits.slice(b % 16, b % 16 + 1)
+}
+
+// TOML floats must not look like integers: ensure a decimal
+// point or exponent. Formatting precision is the language's
+// float rendering (6 significant digits), the same limit
+// the stdlib json module documents.
+pulse tomlx_float_str(x: float) -> str {
+    if x != x { return "nan" }
+    if x > 1.7976931348623157e308 { return "inf" }
+    if x < -1.7976931348623157e308 { return "-inf" }
+    atom text = float_to_str(x)
+    if str_contains(text, ".") || str_contains(text, "e")
+        || str_contains(text, "E") {
+        return text
+    }
+    return text + ".0"
+}

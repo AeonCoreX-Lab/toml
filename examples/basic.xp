@@ -1,0 +1,23 @@
+// Beginner example: one .xp file, everything in one place.
+//
+// In a consumer project this file is src/main.xp, the
+// package is added with `xpm add toml`, and `xpm run`
+// builds it.
+
+~link "toml"
+
+pulse main() {
+    atom text = "title = \"demo\"\n\n[server]\nhost = \"localhost\"\nport = 8080\n"
+    atom doc = toml_parse_or(text, toml_table_empty())
+
+    atom title = toml_get_path_str_or(doc, "title", "untitled")
+    atom host = toml_get_path_str_or(doc, "server.host", "127.0.0.1")
+    atom port = toml_get_path_int_or(doc, "server.port", 80)
+    beam f"{title} on {host}:{port}"
+
+    // Layer overrides over defaults, then print the result
+    // back as canonical TOML.
+    atom overrides = toml_parse_or("[server]\nport = 9090\n", toml_table_empty())
+    atom effective = toml_merge(doc, overrides)
+    beam toml_stringify(effective)
+}

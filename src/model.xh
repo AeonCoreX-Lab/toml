@@ -1,0 +1,582 @@
+// model.xh -- the TOML value model and accessors.
+// Part of the `toml` package; see lib.xh for the overview.
+//
+// A parsed TOML document is a `TomlValue.Table`. Datetimes
+// are kept as their source text in a dedicated variant:
+// this package validates their shape but does no calendar
+// arithmetic (see README "Honest limits").
+
+~link "core"
+~link "string"
+~link "collections"
+
+enum TomlValue {
+    Str(str)
+    Int(int)
+    Float(float)
+    Bool(bool)
+    Datetime(str)
+    Arr(Vec<TomlValue>)
+    Table(Map<str, TomlValue>)
+}
+
+forge TomlError {
+    line: int
+    message: str
+}
+
+// ------------------------------------------------------------ constructors
+
+pulse toml_string(s: str) -> TomlValue { return TomlValue.Str(s) }
+pulse toml_int(n: int) -> TomlValue { return TomlValue.Int(n) }
+pulse toml_float(x: float) -> TomlValue { return TomlValue.Float(x) }
+pulse toml_bool(b: bool) -> TomlValue { return TomlValue.Bool(b) }
+
+// `text` is stored as-is; shape validation happens in the
+// parser, not here.
+pulse toml_datetime(text: str) -> TomlValue { return TomlValue.Datetime(text) }
+
+pulse toml_array_empty() -> TomlValue {
+    atom items: Vec<TomlValue> = spawn Vec<TomlValue> { }
+    return TomlValue.Arr(items)
+}
+
+pulse toml_table_empty() -> TomlValue {
+    atom fields: Map<str, TomlValue> = spawn Map<str, TomlValue> { }
+    return TomlValue.Table(fields)
+}
+
+pulse toml_array(items: Vec<TomlValue>) -> TomlValue {
+    return TomlValue.Arr(items)
+}
+
+pulse toml_table(fields: Map<str, TomlValue>) -> TomlValue {
+    return TomlValue.Table(fields)
+}
+
+// A copy of `arr` with `item` appended; None when `arr` is
+// not an array. The original is not modified.
+pulse toml_push(arr: ref TomlValue, item: ref TomlValue) -> Option<TomlValue> {
+    probe arr {
+        diverge TomlValue.Arr(items) -> { return Option.Some(TomlValue.Arr(tomlx_push_copy(items, item))) }
+    }
+    return Option.None
+}
+
+// A copy of `table` with `key` set (overwriting); None when
+// `table` is not a table. The original is not modified.
+pulse toml_set(table: ref TomlValue, key: str, value: ref TomlValue) -> Option<TomlValue> {
+    probe table {
+        diverge TomlValue.Table(fields) -> { return Option.Some(TomlValue.Table(tomlx_set_copy(fields, key, value))) }
+    }
+    return Option.None
+}
+
+// A copy of `table` without `key`; None when `table` is not
+// a table. Removing an absent key returns an equal table.
+pulse toml_remove(table: ref TomlValue, key: str) -> Option<TomlValue> {
+    probe table {
+        diverge TomlValue.Table(fields) -> { return Option.Some(TomlValue.Table(tomlx_without(fields, key))) }
+    }
+    return Option.None
+}
+
+// ------------------------------------------------------------ predicates
+
+// 0 string, 1 int, 2 float, 3 bool, 4 datetime, 5 array,
+// 6 table. Private.
+pulse tomlx_kind_id(v: ref TomlValue) -> int {
+    probe v {
+        diverge TomlValue.Str(s) -> { return 0 }
+        diverge TomlValue.Int(n) -> { return 1 }
+        diverge TomlValue.Float(x) -> { return 2 }
+        diverge TomlValue.Bool(b) -> { return 3 }
+        diverge TomlValue.Datetime(d) -> { return 4 }
+        diverge TomlValue.Arr(a) -> { return 5 }
+        diverge TomlValue.Table(t) -> { return 6 }
+    }
+    return -1
+}
+
+// "string" / "int" / "float" / "bool" / "datetime" /
+// "array" / "table".
+pulse toml_kind(v: ref TomlValue) -> str {
+    atom id = tomlx_kind_id(v)
+    if id == 0 { return "string" }
+    if id == 1 { return "int" }
+    if id == 2 { return "float" }
+    if id == 3 { return "bool" }
+    if id == 4 { return "datetime" }
+    if id == 5 { return "array" }
+    return "table"
+}
+
+pulse toml_is_string(v: ref TomlValue) -> bool { return tomlx_kind_id(v) == 0 }
+pulse toml_is_int(v: ref TomlValue) -> bool { return tomlx_kind_id(v) == 1 }
+pulse toml_is_float(v: ref TomlValue) -> bool { return tomlx_kind_id(v) == 2 }
+pulse toml_is_bool(v: ref TomlValue) -> bool { return tomlx_kind_id(v) == 3 }
+pulse toml_is_datetime(v: ref TomlValue) -> bool { return tomlx_kind_id(v) == 4 }
+pulse toml_is_array(v: ref TomlValue) -> bool { return tomlx_kind_id(v) == 5 }
+pulse toml_is_table(v: ref TomlValue) -> bool { return tomlx_kind_id(v) == 6 }
+
+// ------------------------------------------------------------ accessors
+
+pulse toml_as_string(v: ref TomlValue) -> Option<str> {
+    probe v {
+        diverge TomlValue.Str(s) -> { return Option.Some(s) }
+    }
+    return Option.None
+}
+
+pulse toml_as_int(v: ref TomlValue) -> Option<int> {
+    probe v {
+        diverge TomlValue.Int(n) -> { return Option.Some(n) }
+    }
+    return Option.None
+}
+
+// Float view: accepts Float, and Int widened to float (the
+// one numeric coercion this package performs, documented
+// here and in the README). Nothing else coerces.
+pulse toml_as_float(v: ref TomlValue) -> Option<float> {
+    probe v {
+        diverge TomlValue.Float(x) -> { return Option.Some(x) }
+        diverge TomlValue.Int(n) -> { return Option.Some(cast(n, float)) }
+    }
+    return Option.None
+}
+
+pulse toml_as_bool(v: ref TomlValue) -> Option<bool> {
+    probe v {
+        diverge TomlValue.Bool(b) -> { return Option.Some(b) }
+    }
+    return Option.None
+}
+
+pulse toml_as_datetime(v: ref TomlValue) -> Option<str> {
+    probe v {
+        diverge TomlValue.Datetime(d) -> { return Option.Some(d) }
+    }
+    return Option.None
+}
+
+// The value under `key` in a table; None when `v` is not a
+// table or the key is absent.
+pulse toml_get(v: ref TomlValue, key: str) -> Option<TomlValue> {
+    probe v {
+        diverge TomlValue.Table(fields) -> { return tomlx_table_get(fields, key) }
+    }
+    return Option.None
+}
+
+// The element at index `i` of an array; None when `v` is
+// not an array or `i` is out of range.
+pulse toml_at(v: ref TomlValue, i: int) -> Option<TomlValue> {
+    probe v {
+        diverge TomlValue.Arr(items) -> { return tomlx_arr_at(items, i) }
+    }
+    return Option.None
+}
+
+// Element/entry count of an array/table; None for scalars.
+pulse toml_len(v: ref TomlValue) -> Option<int> {
+    probe v {
+        diverge TomlValue.Arr(items) -> { return Option.Some(tomlx_vec_len(items)) }
+        diverge TomlValue.Table(fields) -> { return Option.Some(tomlx_map_len(fields)) }
+    }
+    return Option.None
+}
+
+// Table keys sorted byte-wise; None when `v` is not a table.
+pulse toml_keys(v: ref TomlValue) -> Option<Vec<str>> {
+    probe v {
+        diverge TomlValue.Table(fields) -> { return Option.Some(map_keys_sorted(fields)) }
+    }
+    return Option.None
+}
+
+pulse toml_has(v: ref TomlValue, key: str) -> bool {
+    probe v {
+        diverge TomlValue.Table(fields) -> { return tomlx_map_has(fields, key) }
+    }
+    return false
+}
+
+// ------------------------------------------------------------ paths
+// Dotted path ("server.tls.enabled", "items.0.name"): each
+// segment is a table key, or an array index when the current
+// value is an array and the segment is all digits. Keys that
+// themselves contain '.' are not addressable by path -- use
+// toml_get for those. The empty path is the root value.
+
+pulse toml_get_path(v: ref TomlValue, path: str) -> Option<TomlValue> {
+    if path.len() == 0 {
+        return Option.Some(v)
+    }
+    atom segs = str_split(path, ".")
+    shadow cur: TomlValue = v
+    shadow i = 0
+    while i < segs.len() {
+        atom seg = segs.get(i)
+        if seg.len() == 0 { return Option.None }
+        if toml_is_array(cur) {
+            if !tomlx_is_digits(seg) { return Option.None }
+            atom idx = tomlx_parse_index(seg)
+            probe idx {
+                diverge Option.Some(n) -> {
+                    atom child = toml_at(cur, n)
+                    probe child {
+                        diverge Option.Some(c) -> { cur = c }
+                        diverge Option.None -> { return Option.None }
+                    }
+                }
+                diverge Option.None -> { return Option.None }
+            }
+        } elif toml_is_table(cur) {
+            atom child2 = toml_get(cur, seg)
+            probe child2 {
+                diverge Option.Some(c2) -> { cur = c2 }
+                diverge Option.None -> { return Option.None }
+            }
+        } else {
+            return Option.None
+        }
+        i += 1
+    }
+    return Option.Some(cur)
+}
+
+pulse toml_has_path(v: ref TomlValue, path: str) -> bool {
+    atom got = toml_get_path(v, path)
+    probe got {
+        diverge Option.Some(child) -> { return true }
+        diverge Option.None -> { return false }
+    }
+    return false
+}
+
+// Typed path getters with fallbacks -- the configuration
+// read pattern: `toml_get_path_int_or(doc, "server.port", 8080)`.
+pulse toml_get_path_str_or(v: ref TomlValue, path: str, fallback: str) -> str {
+    atom got = toml_get_path(v, path)
+    probe got {
+        diverge Option.Some(child) -> {
+            atom s = toml_as_string(child)
+            probe s {
+                diverge Option.Some(text) -> { return text }
+                diverge Option.None -> { return fallback }
+            }
+        }
+        diverge Option.None -> { return fallback }
+    }
+    return fallback
+}
+
+pulse toml_get_path_int_or(v: ref TomlValue, path: str, fallback: int) -> int {
+    atom got = toml_get_path(v, path)
+    probe got {
+        diverge Option.Some(child) -> {
+            atom n = toml_as_int(child)
+            probe n {
+                diverge Option.Some(num) -> { return num }
+                diverge Option.None -> { return fallback }
+            }
+        }
+        diverge Option.None -> { return fallback }
+    }
+    return fallback
+}
+
+pulse toml_get_path_float_or(v: ref TomlValue, path: str, fallback: float) -> float {
+    atom got = toml_get_path(v, path)
+    probe got {
+        diverge Option.Some(child) -> {
+            atom x = toml_as_float(child)
+            probe x {
+                diverge Option.Some(num) -> { return num }
+                diverge Option.None -> { return fallback }
+            }
+        }
+        diverge Option.None -> { return fallback }
+    }
+    return fallback
+}
+
+pulse toml_get_path_bool_or(v: ref TomlValue, path: str, fallback: bool) -> bool {
+    atom got = toml_get_path(v, path)
+    probe got {
+        diverge Option.Some(child) -> {
+            atom b = toml_as_bool(child)
+            probe b {
+                diverge Option.Some(flag) -> { return flag }
+                diverge Option.None -> { return fallback }
+            }
+        }
+        diverge Option.None -> { return fallback }
+    }
+    return fallback
+}
+
+// ------------------------------------------------------------ equality and merge
+
+// Deep structural equality. Int and Float are different
+// kinds (1 != 1.0), matching TOML's own type distinction;
+// table key order is irrelevant, array order matters.
+pulse toml_equal(a: ref TomlValue, b: ref TomlValue) -> bool {
+    atom ka = tomlx_kind_id(a)
+    atom kb = tomlx_kind_id(b)
+    if ka != kb { return false }
+    if ka == 0 { return tomlx_opt_str_eq(toml_as_string(a), toml_as_string(b)) }
+    if ka == 1 {
+        atom x = toml_as_int(a)
+        atom y = toml_as_int(b)
+        probe x {
+            diverge Option.Some(xv) -> {
+                probe y {
+                    diverge Option.Some(yv) -> { return xv == yv }
+                    diverge Option.None -> { return false }
+                }
+            }
+            diverge Option.None -> { return false }
+        }
+    }
+    if ka == 2 {
+        atom xf = toml_as_float(a)
+        atom yf = toml_as_float(b)
+        probe xf {
+            diverge Option.Some(xfv) -> {
+                probe yf {
+                    diverge Option.Some(yfv) -> { return xfv == yfv }
+                    diverge Option.None -> { return false }
+                }
+            }
+            diverge Option.None -> { return false }
+        }
+    }
+    if ka == 3 {
+        atom xb = toml_as_bool(a)
+        atom yb = toml_as_bool(b)
+        probe xb {
+            diverge Option.Some(xbv) -> {
+                probe yb {
+                    diverge Option.Some(ybv) -> { return xbv == ybv }
+                    diverge Option.None -> { return false }
+                }
+            }
+            diverge Option.None -> { return false }
+        }
+    }
+    if ka == 4 { return tomlx_opt_str_eq(toml_as_datetime(a), toml_as_datetime(b)) }
+    if ka == 5 {
+        probe a {
+            diverge TomlValue.Arr(aa) -> {
+                probe b {
+                    diverge TomlValue.Arr(bb) -> { return tomlx_arr_equal(aa, bb) }
+                }
+            }
+        }
+        return false
+    }
+    probe a {
+        diverge TomlValue.Table(aa) -> {
+            probe b {
+                diverge TomlValue.Table(bb) -> { return tomlx_table_equal(aa, bb) }
+            }
+        }
+    }
+    return false
+}
+
+// Deep merge for configuration layering (defaults under
+// overrides): tables merge key by key recursively, every
+// other value from `b` replaces `a`'s. Pure; inputs are
+// not modified.
+pulse toml_merge(a: ref TomlValue, b: ref TomlValue) -> TomlValue {
+    if toml_is_table(a) && toml_is_table(b) {
+        shadow out: TomlValue = a
+        atom keys = tomlx_keys_or_empty(b)
+        shadow i = 0
+        while i < keys.len() {
+            atom k = keys.get(i)
+            atom bv = tomlx_get_or_empty_table(b, k)
+            if toml_has(out, k) {
+                atom av = tomlx_get_or_empty_table(out, k)
+                out = tomlx_set_or(out, k, toml_merge(av, bv))
+            } else {
+                out = tomlx_set_or(out, k, bv)
+            }
+            i += 1
+        }
+        return out
+    }
+    return b
+}
+
+// ------------------------------------------------------------ private helpers
+// Names starting `tomlx_` are private to this package.
+// Method calls on probe bindings are routed through these
+// ordinary pulses (the stdlib json module's idiom).
+
+pulse tomlx_vec_len(items: ref Vec<TomlValue>) -> int { return items.len() }
+pulse tomlx_map_len(fields: ref Map<str, TomlValue>) -> int { return fields.len() }
+pulse tomlx_map_has(fields: ref Map<str, TomlValue>, k: str) -> bool { return fields.has(k) }
+
+pulse tomlx_table_get(fields: ref Map<str, TomlValue>, key: str) -> Option<TomlValue> {
+    if fields.has(key) {
+        atom val = fields.get(key)
+        return Option.Some(val)
+    }
+    return Option.None
+}
+
+pulse tomlx_arr_at(items: ref Vec<TomlValue>, i: int) -> Option<TomlValue> {
+    if i >= 0 && i < items.len() {
+        atom val = items.get(i)
+        return Option.Some(val)
+    }
+    return Option.None
+}
+
+pulse tomlx_push_copy(items: ref Vec<TomlValue>, item: ref TomlValue) -> Vec<TomlValue> {
+    atom out: Vec<TomlValue> = spawn Vec<TomlValue> { }
+    shadow i = 0
+    while i < items.len() {
+        atom el = items.get(i)
+        out.push(el)
+        i += 1
+    }
+    out.push(item)
+    return out
+}
+
+pulse tomlx_set_copy(fields: ref Map<str, TomlValue>, k: str, value: ref TomlValue) -> Map<str, TomlValue> {
+    atom out: Map<str, TomlValue> = spawn Map<str, TomlValue> { }
+    atom ks = fields.keys()
+    shadow i = 0
+    while i < ks.len() {
+        atom key = ks.get(i)
+        atom val = fields.get(key)
+        out.set(key, val)
+        i += 1
+    }
+    out.set(k, value)
+    return out
+}
+
+pulse tomlx_without(fields: ref Map<str, TomlValue>, k: str) -> Map<str, TomlValue> {
+    atom out: Map<str, TomlValue> = spawn Map<str, TomlValue> { }
+    atom ks = fields.keys()
+    shadow i = 0
+    while i < ks.len() {
+        atom key = ks.get(i)
+        if key != k {
+            atom val = fields.get(key)
+            out.set(key, val)
+        }
+        i += 1
+    }
+    return out
+}
+
+pulse tomlx_keys_or_empty(v: ref TomlValue) -> Vec<str> {
+    atom ks = toml_keys(v)
+    probe ks {
+        diverge Option.Some(kv) -> { return kv }
+        diverge Option.None -> {
+            atom empty: Vec<str> = spawn Vec<str> { }
+            return empty
+        }
+    }
+    atom empty2: Vec<str> = spawn Vec<str> { }
+    return empty2
+}
+
+pulse tomlx_get_or_empty_table(v: ref TomlValue, key: str) -> TomlValue {
+    atom got = toml_get(v, key)
+    probe got {
+        diverge Option.Some(child) -> { return child }
+        diverge Option.None -> { return toml_table_empty() }
+    }
+    return toml_table_empty()
+}
+
+pulse tomlx_set_or(table: ref TomlValue, key: str, value: ref TomlValue) -> TomlValue {
+    atom set = toml_set(table, key, value)
+    probe set {
+        diverge Option.Some(next) -> { return next }
+        diverge Option.None -> { return table }
+    }
+    return table
+}
+
+pulse tomlx_opt_str_eq(x: Option<str>, y: Option<str>) -> bool {
+    probe x {
+        diverge Option.Some(xv) -> {
+            probe y {
+                diverge Option.Some(yv) -> { return xv == yv }
+                diverge Option.None -> { return false }
+            }
+        }
+        diverge Option.None -> { return false }
+    }
+    return false
+}
+
+pulse tomlx_arr_equal(a: ref Vec<TomlValue>, b: ref Vec<TomlValue>) -> bool {
+    if a.len() != b.len() { return false }
+    shadow i = 0
+    while i < a.len() {
+        atom x = a.get(i)
+        atom y = b.get(i)
+        if !toml_equal(x, y) { return false }
+        i += 1
+    }
+    return true
+}
+
+pulse tomlx_table_equal(a: ref Map<str, TomlValue>, b: ref Map<str, TomlValue>) -> bool {
+    if a.len() != b.len() { return false }
+    atom ks = a.keys()
+    shadow i = 0
+    while i < ks.len() {
+        atom k = ks.get(i)
+        if !b.has(k) { return false }
+        atom x = a.get(k)
+        atom y = b.get(k)
+        if !toml_equal(x, y) { return false }
+        i += 1
+    }
+    return true
+}
+
+pulse tomlx_is_digits(s: str) -> bool {
+    if s.len() == 0 { return false }
+    shadow i = 0
+    while i < s.len() {
+        atom b = cast(s.byte_at(i), int)
+        if b < 48 || b > 57 { return false }
+        i += 1
+    }
+    return true
+}
+
+pulse tomlx_parse_index(s: str) -> Option<int> {
+    atom r = str_parse_int(s)
+    probe r {
+        diverge Result.Ok(n) -> {
+            if n < 0 { return Option.None }
+            return Option.Some(n)
+        }
+        diverge Result.Err(msg) -> { return Option.None }
+    }
+    return Option.None
+}
+
+// Value for a key known to be present (callers check with
+// tomlx_map_has first). Routed through an ordinary pulse
+// because method calls on probe bindings do not lower on
+// every backend.
+pulse tomlx_fields_get(fields: ref Map<str, TomlValue>, key: str) -> TomlValue {
+    atom val = fields.get(key)
+    return val
+}

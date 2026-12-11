@@ -1,0 +1,26 @@
+# toml -- an official AeonCoreX-Lab package for XPhage.
+# TOML parsing and serialization: tables, arrays of tables,
+# dotted keys, inline tables, datetimes, typed config reads.
+
+[package]
+name        = "toml"
+version     = "0.1.0"
+description = "TOML parser and serializer for XPhage: tables, arrays of tables, dotted keys, inline tables, datetimes and typed configuration reads"
+authors     = ["AeonCoreX"]
+license     = "AGPL-3.0"
+edition     = "2025"
+repository  = "https://github.com/AeonCoreX-Lab/toml"
+homepage    = "https://github.com/AeonCoreX-Lab/toml"
+keywords    = ["toml", "config", "parser", "serializer", "data"]
+publisher   = "AeonCoreX-Lab"
+xphage_min  = "0.1.0"
+
+[lib]
+path = "src/lib.xh"
+
+[docs]
+path  = "docs/"
+pages = [
+    { title = "Getting Started", file = "getting-started.md", order = 1 },
+    { title = "API Reference",   file = "api.md",             order = 2 },
+]

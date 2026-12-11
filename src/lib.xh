@@ -1,0 +1,88 @@
+// toml -- TOML parsing and serialization for XPhage.
+// An official AeonCoreX-Lab package.
+//
+//     ~link "toml"
+//
+// There is no TOML module in the XPhage standard library,
+// so this package provides the whole surface under the
+// `toml_` prefix (private helpers: `tomlx_`):
+//
+//   toml_parse(text)      -> Result<TomlValue, TomlError>
+//   toml_stringify(doc)   -> str
+//   toml_get_path_*_or    typed configuration reads
+//   toml_merge            defaults-under-overrides layering
+//
+// Layout (modular architecture)
+//   src/model.xh   TomlValue/TomlError, constructors,
+//                  accessors, dotted paths, equality, merge
+//   src/parser.xh  text -> TomlValue (the TOML subset in
+//                  the README, with line-numbered errors)
+//   src/render.xh  TomlValue -> deterministic TOML text
+//   src/lib.xh     this file: text-level conveniences
+//   XPM merges a package's src/*.xh in sorted order with
+//   the [lib] entry (this file) last, so each module may
+//   use the ones before it. All modules are logic-layer
+//   (.xh): no entry point, no I/O, no globals.
+//
+// Semantics shared by the whole package
+//   * Pure/value semantics: inputs are never modified;
+//     set/remove/merge return new values.
+//   * Failure is Option/Result with a line number, never a
+//     panic and never a silent default (the explicit `_or`
+//     forms are the only defaulting pulses).
+//   * Key order is not preserved: output keys are sorted,
+//     which makes toml_stringify deterministic.
+//   * Datetimes keep their source text in a dedicated
+//     variant; shape is validated, no calendar math.
+//   * No closures are used or needed.
+
+~link "core"
+~link "string"
+~link "collections"
+
+// True when `text` is a valid TOML document (in the
+// supported subset).
+pulse toml_is_valid(text: str) -> bool {
+    atom r = toml_parse(text)
+    probe r {
+        diverge Result.Ok(doc) -> { return true }
+        diverge Result.Err(e) -> { return false }
+    }
+    return false
+}
+
+// The parse error as "line <n>: <message>", or None when
+// the text parses. For diagnostics; programmatic handling
+// should use the toml_parse Result.
+pulse toml_parse_error(text: str) -> Option<str> {
+    atom r = toml_parse(text)
+    probe r {
+        diverge Result.Ok(doc) -> { return Option.None }
+        diverge Result.Err(e) -> {
+            return Option.Some(f"line {e.line}: {e.message}")
+        }
+    }
+    return Option.None
+}
+
+// Parse, or yield `fallback` on any error.
+pulse toml_parse_or(text: str, fallback: ref TomlValue) -> TomlValue {
+    atom r = toml_parse(text)
+    probe r {
+        diverge Result.Ok(doc) -> { return doc }
+        diverge Result.Err(e) -> { return fallback }
+    }
+    return fallback
+}
+
+// Parse then re-emit in this package's canonical form
+// (sorted keys, sections for tables). None on invalid
+// input. Comments and original formatting are not kept.
+pulse toml_canonicalize(text: str) -> Option<str> {
+    atom r = toml_parse(text)
+    probe r {
+        diverge Result.Ok(doc) -> { return Option.Some(toml_stringify(doc)) }
+        diverge Result.Err(e) -> { return Option.None }
+    }
+    return Option.None
+}

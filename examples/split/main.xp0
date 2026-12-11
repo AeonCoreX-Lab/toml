@@ -1,0 +1,14 @@
+// Execution layer (.xp0): entry point and output only.
+// All decisions live in logic.xh. (No .xui UI layer here --
+// Fusion UI is on the XPhage roadmap and will fill that
+// seat.)
+
+~link "toml"
+
+pulse main() {
+    atom user_text = "[server]\nport = 9090\n"
+    atom config = app_load_config(user_text)
+    atom address = app_bind_address(config)
+    beam f"listening on {address}"
+    beam toml_stringify(config)
+}

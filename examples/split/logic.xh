@@ -1,0 +1,23 @@
+// Logic layer (.xh): configuration rules as pure pulses.
+// No entry point, no printing -- testable and reusable
+// without the execution layer. The package itself is built
+// the same way: src/*.xh logic modules merged by XPM.
+
+~link "toml"
+
+// Parse configuration text over built-in defaults. Invalid
+// user text falls back to the defaults alone -- the caller
+// decides whether to also surface toml_parse_error.
+pulse app_load_config(user_text: str) -> TomlValue {
+    atom defaults = toml_parse_or(
+        "[server]\nhost = \"127.0.0.1\"\nport = 8080\n[log]\nlevel = \"info\"\n",
+        toml_table_empty())
+    atom user = toml_parse_or(user_text, toml_table_empty())
+    return toml_merge(defaults, user)
+}
+
+pulse app_bind_address(config: ref TomlValue) -> str {
+    atom host = toml_get_path_str_or(config, "server.host", "127.0.0.1")
+    atom port = toml_get_path_int_or(config, "server.port", 8080)
+    return f"{host}:{port}"
+}
