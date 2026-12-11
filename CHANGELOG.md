@@ -16,6 +16,8 @@ at release time fails the release preflight, so keep it current.
 
 ## [Unreleased]
 
+## [0.1.0] - 2026-12-11
+
 The first release of `toml`, an official AeonCoreX-Lab
 package for the [XPhage](https://github.com/xphage-lang/XPhage)
 programming language. The standard library has no TOML
