@@ -16,6 +16,8 @@ at release time fails the release preflight, so keep it current.
 
 ## [Unreleased]
 
+## [0.1.1] - 2026-12-12
+
 ### Added
 
 - New helpers in 0.1.1: `toml_keys_or_empty` and companions (see API docs),
