@@ -218,7 +218,9 @@ pulse main() -> int {
         diverge Option.None -> { check(t, false, "canonicalize succeeds") }
     }
 
-    beam f"toml tests: {t.total} checks, {t.failed} failures"
+    check(t, str_vec_len(toml_keys_or_empty(doc)) == 6, "keys_or_empty table")
+    check(t, str_vec_len(toml_keys_or_empty(toml_int(1))) == 0, "keys_or_empty non-table")
+        beam f"toml tests: {t.total} checks, {t.failed} failures"
     if t.failed > 0 {
         return 1
     }

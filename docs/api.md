@@ -142,3 +142,7 @@ compare as text.
 Deep merge for configuration layering: tables merge key by key
 recursively, every other value from `b` replaces `a`'s. Pure; inputs
 are not modified.
+
+## New in 0.1.1
+
+- `toml_keys_or_empty` — see the source comments in `src/lib.xh` for the exact signature and semantics. Requires XPhage 0.1.1.

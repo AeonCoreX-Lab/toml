@@ -189,3 +189,5 @@ See [CHANGELOG.md](CHANGELOG.md) and [RELEASING.md](RELEASING.md).
 ## License
 
 AGPL-3.0 — see [LICENSE](LICENSE).
+
+Version 0.1.1 adds `toml_keys_or_empty` (see `docs/`), requires XPhage 0.1.1, is signed on Spore (Ed25519), and its CI uses the official `xphage-lang/setup-xphage@v1` action.

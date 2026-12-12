@@ -86,3 +86,16 @@ pulse toml_canonicalize(text: str) -> Option<str> {
     }
     return Option.None
 }
+
+// Sorted keys of a table, or an empty list for non-tables.
+pulse toml_keys_or_empty(v: ref TomlValue) -> Vec<str> {
+    probe toml_keys(v) {
+        diverge Option.Some(ks) -> { return ks }
+        diverge Option.None -> {
+            atom empty: Vec<str> = spawn Vec<str> { }
+            return empty
+        }
+    }
+    atom empty2: Vec<str> = spawn Vec<str> { }
+    return empty2
+}

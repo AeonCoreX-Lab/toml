@@ -41,7 +41,7 @@ That is all. `.github/workflows/release.yml` then:
    seconds if anything disagrees, before any other job runs.
 2. **Test** — fetches the **latest official XPhage release**
    (downloaded from `xphage-lang/XPhage`, verified against its
-   `SHA256SUMS` by `scripts/fetch-xphage.sh`, fail-loud with no
+   `SHA256SUMS` by `the official xphage-lang/setup-xphage@v1 action`, fail-loud with no
    from-source fallback) and runs `tests/run_tests.sh`: the
    value-checked suite plus both examples.
 3. **Package** — builds `toml-<version>.tar.gz`, the complete

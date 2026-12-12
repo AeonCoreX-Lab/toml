@@ -4,7 +4,7 @@
 
 [package]
 name        = "toml"
-version     = "0.1.0"
+version     = "0.1.1"
 description = "TOML parser and serializer for XPhage: tables, arrays of tables, dotted keys, inline tables, datetimes and typed configuration reads"
 authors     = ["AeonCoreX"]
 license     = "AGPL-3.0"
@@ -13,7 +13,7 @@ repository  = "https://github.com/AeonCoreX-Lab/toml"
 homepage    = "https://github.com/AeonCoreX-Lab/toml"
 keywords    = ["toml", "config", "parser", "serializer", "data"]
 publisher   = "AeonCoreX-Lab"
-xphage_min  = "0.1.0"
+xphage_min  = "0.1.1"
 
 [lib]
 path = "src/lib.xh"
